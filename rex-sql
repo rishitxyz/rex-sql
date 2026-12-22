@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Show a query in the Rex pane paired with this terminal."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parent
+CACHE = Path.home() / "Library/Caches/rex-sql"
+FLAVOR = "xyz.rishit.sql"
+TERMINAL = "com.superlogical.terminal.shell"
+MAX_BYTES = 256 * 1024
+# Rex actions inherit the server's minimal PATH on macOS.
+REX = shutil.which("rex") or str(Path.home() / (
+    "Library/Application Support/com.superlogical.rex/RexServer/"
+    "Versions/Current/Rex Server.app/Contents/MacOS/rex"
+))
+
+
+def rex(*args, payload=None):
+    result = subprocess.run(
+        [REX, "--autostart=false", *args],
+        input=json.dumps(payload) if payload is not None else "",
+        text=True, capture_output=True, timeout=10,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Rex command failed.")
+    return json.loads(result.stdout) if result.stdout.strip() else {}
+
+
+def target():
+    anchor = os.environ.get("REX_BLOCK", "")
+    if not re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", anchor):
+        raise RuntimeError("Run inside a Rex terminal with a valid REX_BLOCK.")
+    info = rex("block", "inspect", anchor, "--json")
+    block = info["block"]
+    if (block["block_id"] != anchor or block["flavor"] != TERMINAL
+            or block["placement"] != "placed" or not block.get("window_id")):
+        raise RuntimeError("REX_BLOCK does not identify a live Rex terminal.")
+    return info["session_id"], block
+
+
+def read_sql():
+    if sys.stdin.isatty():
+        raise ValueError("Pipe SQL to rex-sql open on stdin.")
+    data = sys.stdin.buffer.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("Query exceeds 256 KiB.")
+    sql = data.decode("utf-8")
+    if not sql.strip():
+        raise ValueError("Query is empty.")
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)", sql):
+        raise ValueError("Query contains terminal control characters.")
+    return sql
+
+
+def create(session, anchor):
+    creators = rex("block", "types", "--json")["creators"]
+    if any(f["flavor"] == FLAVOR for c in creators for f in c["flavors"]):
+        result = rex("api", "call", "session.new_split", "-", payload={
+            "session_id": session, "anchor_id": anchor, "focus": False,
+            "direction": "horizontal", "side": "after", "ratio": 0.5,
+            "layout": {"block": {"flavor": FLAVOR, "label": "SQL"}},
+        })
+        return result["block_ids"][0], FLAVOR
+    # Rex 1.0 has no Lua block runtime. Run the local viewer as a terminal.
+    if not rex("api", "call", "server.version")["rex_version"].startswith("1.0."):
+        raise RuntimeError("SQL plugin unavailable. Check rex config check and rex block types.")
+    if not os.environ.get("REX_SERVER", "unix:").startswith("unix:"):
+        raise RuntimeError("The Rex 1.0 viewer requires a local server.")
+    result = rex("split", "--json", "--focus=false", "--split=right",
+                 "--shell=none", "--label", "SQL", "-s", session, "-b", anchor,
+                 "--cwd", str(CACHE), "--", sys.executable, str(ROOT / "viewer.py"))
+    return result["block_ids"][0], TERMINAL
+
+
+def terminal_request(block, request, starting):
+    # Relative paths fit Darwin's Unix socket limit even under long home paths.
+    os.chdir(CACHE)
+    path = block[6:] + ".sock"
+    deadline = time.monotonic() + 5
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        while True:
+            try:
+                client.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if not starting or time.monotonic() >= deadline:
+                    raise RuntimeError("SQL viewer unavailable. Close its pane and retry.")
+                time.sleep(0.04)
+        client.sendall(json.dumps(request).encode())
+        client.shutdown(socket.SHUT_WR)
+        if client.recv(1) != b"+":
+            raise RuntimeError("The SQL viewer could not complete the request.")
+
+
+def run(command):
+    session, anchor = target()
+    if command == "check":
+        return
+    sql = read_sql() if command == "open" else None
+    CACHE.mkdir(mode=0o700, exist_ok=True, parents=True)
+    # One lock and block ID per originating terminal. Never cache the SQL here.
+    with (CACHE / anchor["block_id"]).open("a+") as registry:
+        fcntl.flock(registry, fcntl.LOCK_EX)
+        registry.seek(0)
+        saved = registry.read().splitlines()
+        blocks = rex("block", "ls", "-s", session, "--json")["blocks"]
+        active = any([b["block_id"], b["flavor"]] == saved
+                     and b.get("window_id") == anchor["window_id"]
+                     and b["placement"] == "placed" for b in blocks)
+        if active:
+            block, flavor = saved
+        elif command == "open":
+            block, flavor = create(session, anchor["block_id"])
+            registry.truncate(0)
+            registry.write(f"{block}\n{flavor}\n")
+        else:
+            raise RuntimeError("No SQL pane for this terminal.")
+
+        if command == "status":
+            print(json.dumps({"block": block, "flavor": flavor, "anchor": anchor["block_id"]}))
+            return
+        if command == "close":
+            rex("block", "close", block)
+            registry.truncate(0)
+            return
+        if flavor == FLAVOR:
+            method = "update" if sql is not None else "copy_query"
+            result = rex("block", "call", "-b", block, method, "-",
+                         payload={"sql": sql} if sql is not None else {})
+            if not result.get("ok"):
+                raise RuntimeError("The SQL block could not complete the request.")
+        else:
+            terminal_request(block, {"command": command, "sql": sql}, not active)
+        print(block)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["check", "open", "copy", "status", "close"])
+    try:
+        run(parser.parse_args().command)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
+        sys.exit(f"rex-sql: {error}")

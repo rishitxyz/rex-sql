@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rex SQL"
+  short_description: "Show a copyable SQL query beside the agent in Rex"
+  default_prompt: "After rex-sql check succeeds, use $rex-sql to show the query in Rex."
