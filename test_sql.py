@@ -8,10 +8,43 @@ import subprocess
 import tempfile
 import time
 import unittest
+from sql_layout import format_sql
 
 ROOT = Path(__file__).resolve().parent
 REX = Path(os.environ.get("REX_TEST_BIN") or shutil.which("rex")).absolute()
 SQL = "SELECT 'café', '東京', '$HOME', 42\nFROM orders\nWHERE id > 10;\n"
+
+
+class FormatSQL(unittest.TestCase):
+    def test_clause_layout(self):
+        raw = ("SELECT u.name, SUM(o.amount) AS spent FROM users u LEFT JOIN orders o "
+               "ON o.user_id = u.id WHERE o.amount BETWEEN 1 AND 5 AND u.active "
+               "GROUP BY u.name ORDER BY spent DESC;")
+        formatted = """SELECT
+  u.name,
+  SUM(o.amount) AS spent
+FROM users u
+LEFT JOIN orders o
+  ON o.user_id = u.id
+WHERE o.amount BETWEEN 1 AND 5
+  AND u.active
+GROUP BY u.name
+ORDER BY spent DESC;"""
+        self.assertEqual(format_sql(raw), formatted)
+        self.assertEqual(format_sql(formatted), formatted)
+
+    def test_protected_text(self):
+        fragments = ["'it''s  FROM,  x'", '"order by"', "`select  1`", "[foo bar]",
+                     "$txt$abc\n  SELECT x FROM y;$txt$", "/* x /* inner */  WHERE */",
+                     ":foo", "$1", "COUNT(DISTINCT a)", "line -- FROM x\n"]
+        raw = "SELECT " + ", ".join(fragments) + "FROM t WHERE a IS DISTINCT FROM b;"
+        formatted = format_sql(raw)
+        for part in fragments:
+            self.assertIn(part, formatted)
+        self.assertIn("WHERE a IS DISTINCT FROM b", formatted)
+        self.assertIn("\n  SELECT", format_sql("WITH t AS (SELECT id FROM users) SELECT * FROM t;"))
+        for bad in ["SELECT 'abc", "SELECT /* oops", "SELECT $$oops", "SELECT (a FROM u"]:
+            self.assertEqual(format_sql(bad), bad)
 
 
 class RexSQL(unittest.TestCase):
@@ -25,7 +58,8 @@ class RexSQL(unittest.TestCase):
         (self.home / ".local/bin").mkdir(parents=True)
         (self.home / ".local/bin/rex-sql").symlink_to(ROOT / "rex-sql")
         config = self.home / "init.lua"
-        config.write_text('require("rex-sql-config")\nrex.bind("cmd+shift+j", "copy_sql")\n')
+        config.write_text('require("rex-sql-config")\nrex.bind("cmd+shift+j", "copy_sql")\n'
+                          'rex.bind("cmd+shift+l", "pick_sql")\n')
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("REX_")}
         self.env.update(HOME=temp.name, PATH=f'{REX.parent}:{os.environ["PATH"]}',
                         REX_SERVER=f"unix://{temp.name}/s")
@@ -212,6 +246,68 @@ class RexSQL(unittest.TestCase):
         self.cli("copy --all")
         self.wait(lambda: len(self.copies()) == 2)
         self.assertEqual(self.copies()[-1], replacement)
+
+    def test_format_toggle_and_copy(self):
+        original = "SELECT\tid, name FROM users WHERE active;\r\n"
+        block = self.cli("open", original)
+        self.rex("block", "call", "-b", block, "resize", '{"columns":54,"rows":12}')
+        screen = lambda: self.rex("capture", "-b", block, "--trim")
+        self.wait(lambda: "f Format" in screen())
+        self.assertNotIn("Pick", screen())
+        self.rex("send-key", "-b", block, "f")
+        self.wait(lambda: "f Original" in screen())
+        self.assertIn("SELECT\n    id,\n    name\n  FROM users", screen())
+        self.assertEqual(self.copies(), [])
+        self.rex("do", "-b", self.anchor, "copy_sql")
+        self.wait(lambda: len(self.copies()) == 1)
+        self.assertEqual(self.copies()[0], "SELECT\n  id,\n  name\nFROM users\nWHERE active;")
+        self.rex("send-key", "-b", block, "f", "y")
+        self.wait(lambda: len(self.copies()) == 2)
+        self.assertEqual(self.copies()[-1], original)
+
+    def test_picker(self):
+        # No Rex.app is attached. Exercise the actual action, substituting only
+        # the human's response to the native picker. Cancel the second time.
+        config = self.home / "init.lua"
+        with config.open("a") as file:
+            file.write('''
+rex.ui.pick = function(prompt)
+  assert(#prompt.items == 3)
+  assert(prompt.items[2].title == "2. Paid orders")
+  assert(prompt.items[3].title == "3. Paid orders")
+  if prompt.items[2].detail == "Current" then return nil, "cancelled" end
+  return prompt.items[2].id
+end
+''')
+        self.rex("config", "reload")
+        batch = ("-- 1. Users\nSELECT id FROM users;\n\n-- 2. Paid orders\nSELECT amount FROM orders;"
+                 "\n\n-- 3. Paid orders\nSELECT date FROM orders;")
+        block = self.cli("open --batch", batch)
+        self.rex("block", "call", "-b", block, "resize", '{"columns":34,"rows":10}')
+        screen = lambda: self.rex("capture", "-b", block, "--trim")
+        self.wait(lambda: "⌘⇧L Pick" in screen())
+        self.rex("send-key", "-b", block, "f")
+        self.wait(lambda: "f Original" in screen())
+        self.rex("do", "-b", self.anchor, "pick_sql")
+        self.wait(lambda: "2/3" in screen())
+        self.assertIn("amount", screen())
+        self.assertIn("f Original", screen())
+        self.assertEqual(self.focus(), self.anchor)
+        self.rex("do", "-b", block, "pick_sql")
+        self.assertIn("2/3", screen())
+        self.assertEqual(self.copies(), [])
+        items = json.loads(self.cli("list", anchor=block))
+        self.assertTrue(items[1]["current"])
+        self.assertNotIn("SELECT", str(items))
+        self.cli("copy --all")
+        self.wait(lambda: len(self.copies()) == 1)
+        self.assertEqual(self.copies()[-1], batch.replace("SELECT ", "SELECT\n  ").replace(" FROM", "\nFROM"))
+        self.cli("select " + items[2]["id"], anchor=block)
+        self.wait(lambda: "3/3" in screen())
+        self.cli("open --batch", batch)
+        self.cli("select " + items[1]["id"], fail=True)
+        self.wait(lambda: "1/3" in screen())
+        self.assertIn("f Format", screen())
 
     def test_two_agents(self):
         other = json.loads(self.rex("split", "-s", self.session, "--shell=none", "--json",

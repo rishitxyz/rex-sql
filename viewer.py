@@ -48,12 +48,16 @@ def write(data):
 class Viewer:
     def __init__(self):
         self.queries = []
+        self.formatted = False
         self.select(0)
 
     def select(self, index):
         self.index = index
         self.offset = self.copied_until = 0
         self.layout_width = None
+
+    def text(self, query):
+        return query.get("formatted", query["sql"]) if self.formatted else query["sql"]
 
     def draw(self):
         width, height = os.get_terminal_size()
@@ -62,7 +66,7 @@ class Viewer:
         multiple = len(self.queries) > 1
         query = self.queries[self.index] if self.queries else {"sql": "Waiting for SQL…"}
         if self.layout_width != width:
-            self.rows = list(wrap(query["sql"], room))
+            self.rows = list(wrap(self.text(query), room))
             self.layout_width = width
         out = ["\033[H\033[2J"]
         top = 2 if height >= 6 else 1
@@ -77,17 +81,21 @@ class Viewer:
                 title = next(wrap(title, available - 1)) + "…"
             out.append(f"{pad}{ACCENT}{title}{RESET}\033[1;{column}H{counter}")
             top = 3 if height >= 6 else 2
-        page = max(1, height - top - 1)
+        two_rows = multiple and room < 40 and height >= 6
+        page = max(1, height - top - 1 - two_rows)
         self.last = max(0, len(self.rows) - page)
         self.offset = max(0, min(self.offset, self.last))
         for i, line in enumerate(self.rows[self.offset:self.offset + page], top):
             out.append(f"\033[{i};1H{pad}" + TOKEN.sub(highlight, line))
         hint = self.feedback if self.copied_until > time.monotonic() else "y Copy"
-        keys = ""
-        if multiple and hint != "Copied all":
-            keys = "   Y Copy all" if room >= 19 else "  Y All"
-        if len(hint + keys) + 10 <= room:
-            keys += "   q Close"
+        keys = "  Y Copy all" if multiple and hint != "Copied all" else ""
+        controls = "f Original" if self.formatted else "f Format"
+        if multiple:
+            controls += "  ⌘⇧L Pick"
+        if two_rows:
+            out.append(f"\033[{height - 1};1H{pad}{DIM}{controls}{RESET}")
+        else:
+            keys += "  " + controls
         if self.last:
             free = room - len(hint + keys)
             if free >= 6:
@@ -95,6 +103,8 @@ class Viewer:
                 pos = f"   {self.offset + page}/{len(self.rows)}"
                 if len(hint + keys + pos) <= room:
                     keys += pos
+        if len(hint + keys) + 9 <= room:
+            keys += "  q Close"
         out.append(f"\033[{height};1H{pad}{ACCENT}{hint}{DIM}{keys}{RESET}")
         write("".join(out))
 
@@ -102,11 +112,11 @@ class Viewer:
         if not self.queries:
             return
         if copy_all and len(self.queries) > 1:
-            sql = "\n\n".join(f"-- {i}. {q['title']}\n{q['sql']}"
+            sql = "\n\n".join(f"-- {i}. {q['title']}\n{self.text(q)}"
                               for i, q in enumerate(self.queries, 1))
             self.feedback = "Copied all"
         else:
-            sql = self.queries[self.index]["sql"]
+            sql = self.text(self.queries[self.index])
             self.feedback = "Copied"
         # Rex delivers OSC 52 to the connected client, as for native blocks.
         write("\033]52;c;" + base64.b64encode(sql.encode()).decode() + "\a")
@@ -118,7 +128,20 @@ class Viewer:
             data = json.loads(stream.read(2 * 1024 * 1024))
         if data["command"] == "open":
             self.queries = data.get("queries") or [{"sql": data["sql"]}]
+            self.formatted = False
             self.select(0)
+        elif data["command"] == "list" and self.queries:
+            items = [{"id": q["id"], "title": q.get("title", "SQL query"), "current": i == self.index}
+                     for i, q in enumerate(self.queries)]
+            conn.sendall(b"+" + json.dumps({"items": items}).encode())
+            return
+        elif data["command"] == "select":
+            for i, query in enumerate(self.queries):
+                if query["id"] == data["id"]:
+                    self.select(i)
+                    break
+            else:
+                return
         elif data["command"] in ("copy", "copy_all") and self.queries:
             self.copy(data["command"] == "copy_all")
         else:
@@ -129,6 +152,9 @@ class Viewer:
     def key(self, key):
         if key in (b"y", b"Y"):
             self.copy(key == b"Y")
+        elif key == b"f":
+            self.formatted = not self.formatted
+            self.select(self.index)
         elif key in (b"\033[C", b"\033[D") and len(self.queries) > 1:
             delta = 1 if key == b"\033[C" else -1
             self.select((self.index + delta) % len(self.queries))

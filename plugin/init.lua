@@ -51,6 +51,10 @@ local function select_query(c, index)
   c.index, c.width, c.offset, c.copied = index, nil, 0, nil
 end
 
+local function text(c, query)
+  return c.formatted and query.formatted or query.sql
+end
+
 function SQL:draw(frame)
   local c = self.cache
   local margin = frame.width >= 30 and 2 or 0
@@ -72,9 +76,10 @@ function SQL:draw(frame)
     frame:print(math.max(1, frame.width - margin - rex.text.width(counter) + 1), 1, counter)
     top = frame.height >= 6 and 3 or 2
   end
-  c.page = math.max(1, frame.height - top - 1)
+  local two_rows = multiple and width < 40 and frame.height >= 6
+  c.page = math.max(1, frame.height - top - (two_rows and 2 or 1))
   if c.width ~= width then
-    c.rows = layout(query and query.sql or "Waiting for SQL…", width)
+    c.rows = layout(query and text(c, query) or "Waiting for SQL…", width)
     c.width = width
   end
   c.last = math.max(0, #c.rows - c.page)
@@ -84,17 +89,21 @@ function SQL:draw(frame)
   end
   if frame.height < 2 then return end
   local hint = c.copied and c.copied.message or "y Copy"
-  local keys = ""
-  if multiple and hint ~= "Copied all" then
-    keys = width >= 19 and "   Y Copy all" or "  Y All"
+  local keys = multiple and hint ~= "Copied all" and "  Y Copy all" or ""
+  local controls = c.formatted and "f Original" or "f Format"
+  if multiple then controls = controls .. "  ⌘⇧L Pick" end
+  if two_rows then
+    frame:print(1 + margin, frame.height - 1, dim(controls))
+  else
+    keys = keys .. "  " .. controls
   end
-  if #hint + #keys + 10 <= width then keys = keys .. "   q Close" end
-  local free = width - #hint - #keys
+  local free = width - rex.text.width(hint .. keys)
   if c.last > 0 and free >= 6 then
     local pos = ("   %d/%d"):format(c.offset + c.page, #c.rows)
     keys = keys .. (free >= 13 and "   j/k Scroll" or "   j/k")
-    if #hint + #keys + #pos <= width then keys = keys .. pos end
+    if rex.text.width(hint .. keys .. pos) <= width then keys = keys .. pos end
   end
+  if rex.text.width(hint .. keys) + 9 <= width then keys = keys .. "  q Close" end
   frame:print(1 + margin, frame.height, accent(hint), dim(keys))
 end
 
@@ -108,6 +117,7 @@ local function update(self, queries)
   local bytes = 0
   for i, query in ipairs(queries) do
     if type(query) ~= "table" or not valid(query.sql) then return { ok = false } end
+    if query.formatted and not valid(query.formatted) then return { ok = false } end
     bytes = bytes + #query.sql
     if #queries > 1 then
       if not valid(query.title) or query.title:find("[\r\n]") then return { ok = false } end
@@ -117,6 +127,7 @@ local function update(self, queries)
   if bytes > 262144 then return { ok = false } end
   -- Rex persists state across restarts. Query text belongs in the live cache.
   self.cache.queries = queries
+  self.cache.formatted = false
   select_query(self.cache, 1)
   self:redraw()
   return { ok = true }
@@ -134,6 +145,30 @@ SQL.methods.update_batch = {
   end,
 }
 
+SQL.methods.list_queries = function(self)
+  local c = self.cache
+  if not c.queries then return { ok = false } end
+  local items = {}
+  for i, query in ipairs(c.queries) do
+    items[i] = { id = query.id, title = query.title or "SQL query", current = i == c.index }
+  end
+  return { ok = true, items = items }
+end
+
+SQL.methods.select_query = {
+  args = { id = "string" },
+  run = function(self, args)
+    for i, query in ipairs(self.cache.queries or {}) do
+      if query.id == args.id then
+        select_query(self.cache, i)
+        self:redraw()
+        return { ok = true }
+      end
+    end
+    return { ok = false }
+  end,
+}
+
 local function copy(self, all)
   local c = self.cache
   if not c.queries then return { ok = false } end
@@ -141,12 +176,12 @@ local function copy(self, all)
   if all and #c.queries > 1 then
     local parts = {}
     for i, query in ipairs(c.queries) do
-      parts[i] = ("-- %d. %s\n%s"):format(i, query.title, query.sql)
+      parts[i] = ("-- %d. %s\n%s"):format(i, query.title, text(c, query))
     end
     self:copy(table.concat(parts, "\n\n"))
     marker.message = "Copied all"
   else
-    self:copy(c.queries[c.index].sql)
+    self:copy(text(c, c.queries[c.index]))
   end
   c.copied = marker
   self:redraw()
@@ -170,6 +205,11 @@ SQL.methods.copy_query = function(self) return copy(self) end
 SQL.methods.copy_all = function(self) return copy(self, true) end
 SQL.keys.y = function(self) copy(self) end
 SQL.keys.Y = function(self) copy(self, true) end
+SQL.keys.f = function(self)
+  local c = self.cache
+  c.formatted = not c.formatted
+  select_query(c, c.index)
+end
 SQL.keys.left = function(self) navigate(self, -1) end
 SQL.keys.right = function(self) navigate(self, 1) end
 SQL.keys.q = function(self) self:close() end

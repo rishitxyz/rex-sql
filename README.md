@@ -22,6 +22,7 @@ Add these lines to `~/.config/rex/init.lua`. Change the binding if you already u
 ```lua
 require("rex-sql-config")
 rex.bind("cmd+shift+j", "copy_sql")
+rex.bind("cmd+shift+l", "pick_sql")
 ```
 
 Run `rex config check`, then `rex config reload`. On Rex Server 1.1, `rex block types` should list `xyz.rishit.sql`.
@@ -41,6 +42,10 @@ SQL
 
 Try **Copy SQL Query** in the Rex command palette or press **⌘⇧J** from the originating terminal. In the SQL pane, press `y` to copy, `j` or `k` to scroll, `g` or `G` to jump to the first or last line, and `q` to close.
 
+Press `f` in the SQL pane to reformat the query. Press `f` again to restore the original. The footer shows the next action: **f Format** or **f Original**. The setting applies to the whole batch until you open new SQL. All copy commands use the selected format.
+
+The built-in formatter changes spacing and line breaks around common SQL clauses. It preserves keyword case and runs locally. For dialect-specific syntax or scripts that depend on whitespace, use the original view.
+
 From the originating terminal, `rex-sql status` prints the block IDs, `rex-sql copy` requests a copy, and `rex-sql close` dismisses the pane.
 
 ## Browse multiple queries
@@ -59,12 +64,14 @@ SQL
 
 The pane shows one query at a time. Use **←** and **→** to browse. Each direction wraps around at the end of the list.
 
+Press **⌘⇧L** in either pane or choose **Pick SQL Query…** in the Rex command palette. Search by title or number, then press **Return** to jump to a query. **Esc** cancels. Rex can show this picker on other connected clients, so it receives only numbered titles and a marker for the current query. Keep sensitive data out of titles.
+
 | In the SQL pane | From the agent pane | Clipboard contents |
 | --- | --- | --- |
 | `y` | **⌘⇧J** or `rex-sql copy` | The current query, including its own comments and excluding its numbered title |
 | `Y` | `rex-sql copy --all` | Every query in order, with numbered titles and a blank line between queries |
 
-Batch mode reserves lines such as `-- 2. Active users` for query boundaries. Semicolons and blank lines inside a query stay intact. Include any statement terminators you need. For a script you want to copy exactly as written, use `open` without `--batch`.
+Batch mode reserves lines such as `-- 2. Active users` for query boundaries. Include any statement terminators you need. For a script you want to copy exactly as written, use `open` without `--batch` and keep the original view.
 
 ## Set up agents
 
@@ -84,7 +91,7 @@ Start a new agent session in Rex. Ask for a query, then ask the agent to change 
 
 ## Query handling
 
-`open` accepts UTF-8 on standard input up to 256 KiB for the whole input. A quoted heredoc preserves shell characters and adds a final newline. Batch mode removes surrounding line breaks from each query. Both modes preserve internal line breaks and tabs when you copy.
+`open` accepts UTF-8 on standard input up to 256 KiB for the whole input. A quoted heredoc preserves shell characters and adds a final newline. Batch mode removes surrounding line breaks from each query. The original view preserves internal line breaks and tabs when you copy.
 
 The viewer holds the current set of queries in memory. The launcher stores pane IDs and local sockets under `~/Library/Caches/rex-sql`. Rex, your agent, shell history, and clipboard managers can retain displayed or copied text. Use placeholders for credentials.
 

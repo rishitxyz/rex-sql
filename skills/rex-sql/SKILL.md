@@ -32,6 +32,6 @@ REX_SQL_END
 
 Each `open` replaces the contents of this terminal's SQL pane. For revisions to a batch, resend the full updated batch unless the user asks for a single query. Send only SQL and SQL comments. Use placeholders for secrets. Never run the query or change the clipboard to show it.
 
-On success, the command prints the SQL block ID. Briefly explain the result. For a batch, mention `←` and `→` to browse, `y` to copy the current query, and `Y` to copy all with titles. For one query, mention `y` to copy. Keep important warnings in the conversation. On failure, include the SQL in a fenced `sql` block and briefly report the issue. Never switch to a different terminal or set `REX_BLOCK` yourself.
+On success, the command prints the SQL block ID. Briefly explain the result. Press `f` in the SQL pane to switch between formatted and original SQL. Copies use the displayed format. For a batch, mention **Pick SQL Query…** in the Rex command palette or `←` and `→` to browse, `y` to copy the current query, and `Y` to copy all with titles. Rex may show titles on other connected clients, so keep sensitive values out of them. For one query, mention `y` to copy. Keep important warnings in the conversation. On failure, include the SQL in a fenced `sql` block and briefly report the issue. Never switch to a different terminal or set `REX_BLOCK` yourself.
 
 Use `rex-sql close` if the user asks to dismiss the pane. Only on an explicit clipboard request, use `rex-sql copy` for the current query or `rex-sql copy --all` for the whole batch.

@@ -6,11 +6,13 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from sql_layout import format_sql
 
 ROOT = Path(__file__).resolve().parent
 CACHE = Path.home() / "Library/Caches/rex-sql"
@@ -35,13 +37,13 @@ def rex(*args, payload=None):
     return json.loads(result.stdout) if result.stdout.strip() else {}
 
 
-def target():
+def target(allow_viewer=False):
     anchor = os.environ.get("REX_BLOCK", "")
     if not re.fullmatch(r"block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", anchor):
         raise RuntimeError("Run inside a Rex terminal with a valid REX_BLOCK.")
     info = rex("block", "inspect", anchor, "--json")
     block = info["block"]
-    if (block["block_id"] != anchor or block["flavor"] != TERMINAL
+    if (block["block_id"] != anchor or block["flavor"] not in ((TERMINAL, FLAVOR) if allow_viewer else (TERMINAL,))
             or block["placement"] != "placed" or not block.get("window_id")):
         raise RuntimeError("REX_BLOCK does not identify a live Rex terminal.")
     return info["session_id"], block
@@ -80,6 +82,17 @@ def parse_batch(sql):
     size = sum(len(f"-- {i}. {q['title']}\n{q['sql']}".encode()) for i, q in enumerate(queries, 1))
     if size + 2 * (len(queries) - 1) > MAX_BYTES:
         raise ValueError("Formatted batch exceeds 256 KiB.")
+    return queries
+
+
+def prepare_queries(sql, batch):
+    queries = parse_batch(sql) if batch else [{"sql": sql}]
+    for query in queries:
+        # A replacement batch must invalidate choices in any still-open picker.
+        query["id"] = secrets.token_hex(12)
+        formatted = format_sql(query["sql"])
+        if formatted != query["sql"]:
+            query["formatted"] = formatted
     return queries
 
 
@@ -122,16 +135,37 @@ def terminal_request(block, request, starting):
         client.shutdown(socket.SHUT_WR)
         if client.recv(1) != b"+":
             raise RuntimeError("The SQL viewer rejected the request. Close its pane and retry.")
+        if request["command"] == "list":
+            with client.makefile("rb") as stream:
+                return json.load(stream)
 
 
-def run(command, batch=False, copy_all=False):
-    session, anchor = target()
+def request(block, flavor, command, payload, starting=False):
+    if flavor == FLAVOR:
+        method = {"open": "update_batch", "copy": "copy_query", "copy_all": "copy_all",
+                  "list": "list_queries", "select": "select_query"}[command]
+        if command == "open":
+            payload = {"queries": json.dumps(payload["queries"], ensure_ascii=False)}
+        result = rex("block", "call", "-b", block, method, "-", payload=payload)
+        if not result.get("ok"):
+            raise RuntimeError("The SQL block could not complete the request.")
+    else:
+        result = terminal_request(block, {"command": command, **payload}, starting)
+    print(json.dumps(result["items"]) if command == "list" else block)
+
+
+def run(command, batch=False, copy_all=False, choice=None):
+    allow_viewer = command in ("list", "select", "copy")
+    session, anchor = target(allow_viewer)
     if command == "check":
         return
-    payload = {}
+    payload = {"id": choice} if choice is not None else {}
     if command == "open":
-        sql = read_sql()
-        payload = {"queries": parse_batch(sql)} if batch else {"sql": sql}
+        payload = {"queries": prepare_queries(read_sql(), batch)}
+    if copy_all:
+        command = "copy_all"
+    if allow_viewer and (anchor["flavor"] == FLAVOR or (CACHE / (anchor["block_id"][6:] + ".sock")).is_socket()):
+        return request(anchor["block_id"], anchor["flavor"], command, payload)
     CACHE.mkdir(mode=0o700, exist_ok=True, parents=True)
     # One lock and block ID per originating terminal. Never cache the SQL here.
     with (CACHE / anchor["block_id"]).open("a+") as registry:
@@ -158,20 +192,7 @@ def run(command, batch=False, copy_all=False):
             rex("block", "close", block)
             registry.truncate(0)
             return
-        if flavor == FLAVOR:
-            if batch:
-                method = "update_batch"
-                payload = {"queries": json.dumps(payload["queries"], ensure_ascii=False)}
-            elif command == "open":
-                method = "update"
-            else:
-                method = "copy_all" if copy_all else "copy_query"
-            result = rex("block", "call", "-b", block, method, "-", payload=payload)
-            if not result.get("ok"):
-                raise RuntimeError("The SQL block could not complete the request.")
-        else:
-            terminal_request(block, {"command": "copy_all" if copy_all else command, **payload}, not active)
-        print(block)
+        request(block, flavor, command, payload, not active)
 
 
 if __name__ == "__main__":
@@ -181,6 +202,8 @@ if __name__ == "__main__":
         "--batch", action="store_true", help="Separate queries with numbered headers: -- 1. Title")
     commands.add_parser("copy", help="Copy the selected query").add_argument(
         "--all", dest="copy_all", action="store_true", help="Copy all queries with numbered headers")
+    commands.add_parser("list", help="List query titles and IDs for the Rex picker")
+    commands.add_parser("select", help="Show a query by picker ID").add_argument("choice")
     for name in ("check", "status", "close"):
         commands.add_parser(name)
     try:
