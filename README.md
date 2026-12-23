@@ -43,6 +43,29 @@ Try **Copy SQL Query** in the Rex command palette or press **⌘⇧J** from the 
 
 From the originating terminal, `rex-sql status` prints the block IDs, `rex-sql copy` requests a copy, and `rex-sql close` dismisses the pane.
 
+## Browse multiple queries
+
+Ask your agent for several queries or send them together with `open --batch`. Start each query with a numbered SQL comment in column one. Give each query a title and number them consecutively from 1.
+
+```sh
+rex-sql open --batch <<'SQL'
+-- 1. Total users
+SELECT COUNT(*) FROM users;
+
+-- 2. Active users
+SELECT * FROM users WHERE active = true;
+SQL
+```
+
+The pane shows one query at a time. Use **←** and **→** to browse. Each direction wraps around at the end of the list.
+
+| In the SQL pane | From the agent pane | Clipboard contents |
+| --- | --- | --- |
+| `y` | **⌘⇧J** or `rex-sql copy` | The current query, including its own comments and excluding its numbered title |
+| `Y` | `rex-sql copy --all` | Every query in order, with numbered titles and a blank line between queries |
+
+Batch mode reserves lines such as `-- 2. Active users` for query boundaries. Semicolons and blank lines inside a query stay intact. Include any statement terminators you need. For a script you want to copy exactly as written, use `open` without `--batch`.
+
 ## Set up agents
 
 Link the skill for each agent you use.
@@ -61,9 +84,9 @@ Start a new agent session in Rex. Ask for a query, then ask the agent to change 
 
 ## Query handling
 
-`open` accepts UTF-8 on standard input up to 256 KiB. Copy uses the original text, including line breaks and tabs. A quoted heredoc preserves shell characters and adds a final newline.
+`open` accepts UTF-8 on standard input up to 256 KiB for the whole input. A quoted heredoc preserves shell characters and adds a final newline. Batch mode removes surrounding line breaks from each query. Both modes preserve internal line breaks and tabs when you copy.
 
-The viewer holds the current query in memory. The launcher stores pane IDs and local sockets under `~/Library/Caches/rex-sql`. Rex, your agent, shell history, and clipboard managers can retain displayed or copied text. Use placeholders for credentials.
+The viewer holds the current set of queries in memory. The launcher stores pane IDs and local sockets under `~/Library/Caches/rex-sql`. Rex, your agent, shell history, and clipboard managers can retain displayed or copied text. Use placeholders for credentials.
 
 ## Test
 

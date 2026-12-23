@@ -46,55 +46,98 @@ def write(data):
 
 
 class Viewer:
-    sql = ""
-    offset = 0
-    copied_until = 0
-    layout_width = None
+    def __init__(self):
+        self.queries = []
+        self.select(0)
+
+    def select(self, index):
+        self.index = index
+        self.offset = self.copied_until = 0
+        self.layout_width = None
 
     def draw(self):
         width, height = os.get_terminal_size()
         pad = "  " if width >= 30 else ""
+        room = max(2, width - 2 * len(pad))
+        multiple = len(self.queries) > 1
+        query = self.queries[self.index] if self.queries else {"sql": "Waiting for SQL…"}
         if self.layout_width != width:
-            self.rows = list(wrap(self.sql or "Waiting for SQL…", max(2, width - len(pad) * 2)))
+            self.rows = list(wrap(query["sql"], room))
             self.layout_width = width
+        out = ["\033[H\033[2J"]
         top = 2 if height >= 6 else 1
+        if multiple and height >= 3:
+            counter = f"{self.index + 1}/{len(self.queries)}"
+            if room >= len(counter) + 4:
+                counter = f"← {counter} →"
+            column = max(1, width - len(pad) - len(counter) + 1)
+            available = room - len(counter) - 2
+            title = query["title"] if available >= 2 else ""
+            if title and next(wrap(title, available)) != title:
+                title = next(wrap(title, available - 1)) + "…"
+            out.append(f"{pad}{ACCENT}{title}{RESET}\033[1;{column}H{counter}")
+            top = 3 if height >= 6 else 2
         page = max(1, height - top - 1)
         self.last = max(0, len(self.rows) - page)
         self.offset = max(0, min(self.offset, self.last))
-        out = ["\033[H\033[2J"]
         for i, line in enumerate(self.rows[self.offset:self.offset + page], top):
             out.append(f"\033[{i};1H{pad}" + TOKEN.sub(highlight, line))
-        hint = "Copied" if self.copied_until > time.monotonic() else "y Copy"
-        room = width - 2 * len(pad)
-        keys = "   q Close" if room >= 16 else ""
-        if self.last and room >= 22:
-            keys += "   j/k Scroll" if room >= 29 else "   j/k"
-            pos = f"   {self.offset + page}/{len(self.rows)}"
-            if len(hint + keys + pos) <= room:
-                keys += pos
+        hint = self.feedback if self.copied_until > time.monotonic() else "y Copy"
+        keys = ""
+        if multiple and hint != "Copied all":
+            keys = "   Y Copy all" if room >= 19 else "  Y All"
+        if len(hint + keys) + 10 <= room:
+            keys += "   q Close"
+        if self.last:
+            free = room - len(hint + keys)
+            if free >= 6:
+                keys += "   j/k Scroll" if free >= 13 else "   j/k"
+                pos = f"   {self.offset + page}/{len(self.rows)}"
+                if len(hint + keys + pos) <= room:
+                    keys += pos
         out.append(f"\033[{height};1H{pad}{ACCENT}{hint}{DIM}{keys}{RESET}")
         write("".join(out))
 
-    def copy(self):
-        if self.sql:
-            # Rex delivers OSC 52 to the connected client, as for native blocks.
-            write("\033]52;c;" + base64.b64encode(self.sql.encode()).decode() + "\a")
-            self.copied_until = time.monotonic() + 1.5
+    def copy(self, copy_all=False):
+        if not self.queries:
+            return
+        if copy_all and len(self.queries) > 1:
+            sql = "\n\n".join(f"-- {i}. {q['title']}\n{q['sql']}"
+                              for i, q in enumerate(self.queries, 1))
+            self.feedback = "Copied all"
+        else:
+            sql = self.queries[self.index]["sql"]
+            self.feedback = "Copied"
+        # Rex delivers OSC 52 to the connected client, as for native blocks.
+        write("\033]52;c;" + base64.b64encode(sql.encode()).decode() + "\a")
+        self.copied_until = time.monotonic() + 1.5
 
     def request(self, conn):
         conn.settimeout(3)
         with conn.makefile("rb") as stream:
             data = json.loads(stream.read(2 * 1024 * 1024))
         if data["command"] == "open":
-            self.sql = data["sql"]
-            self.offset = self.copied_until = 0
-            self.layout_width = None
-        elif data["command"] == "copy" and self.sql:
-            self.copy()
+            self.queries = data.get("queries") or [{"sql": data["sql"]}]
+            self.select(0)
+        elif data["command"] in ("copy", "copy_all") and self.queries:
+            self.copy(data["command"] == "copy_all")
         else:
             return
         self.draw()
         conn.sendall(b"+")
+
+    def key(self, key):
+        if key in (b"y", b"Y"):
+            self.copy(key == b"Y")
+        elif key in (b"\033[C", b"\033[D") and len(self.queries) > 1:
+            delta = 1 if key == b"\033[C" else -1
+            self.select((self.index + delta) % len(self.queries))
+        elif key in (b"j", b"\033[B"):
+            self.offset += 1
+        elif key in (b"k", b"\033[A"):
+            self.offset -= 1
+        elif key in (b"g", b"G"):
+            self.offset = self.last if key == b"G" else 0
 
     def run(self, listener):
         # Wake select on resize without writing to stdout from a signal handler.
@@ -105,6 +148,7 @@ class Viewer:
         signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         self.draw()
+        pending = b""
         while True:
             timeout = max(0, self.copied_until - time.monotonic()) if self.copied_until else None
             ready, _, _ = select.select([listener, sys.stdin, read_fd], [], [], timeout)
@@ -120,17 +164,19 @@ class Viewer:
                         pass
                 continue
             if sys.stdin in ready:
-                key = os.read(0, 64)
-                if key in (b"q", b"\x03", b""):
+                chunk = os.read(0, 64)
+                if not chunk:
                     return
-                if key == b"y":
-                    self.copy()
-                elif key in (b"j", b"\033[B"):
-                    self.offset += 1
-                elif key in (b"k", b"\033[A"):
-                    self.offset -= 1
-                elif key in (b"g", b"G"):
-                    self.offset = self.last if key == b"G" else 0
+                # One read may contain several arrow keys or just part of one.
+                pending += chunk
+                while pending:
+                    if pending in (b"\033", b"\033["):
+                        break
+                    size = 3 if pending.startswith(b"\033[") else 1
+                    key, pending = pending[:size], pending[size:]
+                    if key in (b"q", b"\x03"):
+                        return
+                    self.key(key)
             self.draw()
 
 

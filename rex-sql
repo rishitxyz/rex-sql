@@ -61,6 +61,28 @@ def read_sql():
     return sql
 
 
+def parse_batch(sql):
+    # Only explicit, numbered headers are boundaries. A query can be a whole
+    # transaction or function with embedded comments, semicolons and blank lines.
+    headers = list(re.finditer(r"^-- ([0-9]+)\.(?:[ \t]+([^\r\n]*))?\r?$", sql, re.MULTILINE))
+    if len(headers) < 2 or sql[:headers[0].start()].strip():
+        raise ValueError("Start each query with a header like -- 1. Title. Supply at least two.")
+    queries = []
+    for i, header in enumerate(headers, 1):
+        title = (header[2] or "").strip().replace("\t", " ")
+        if header[1] != str(i) or not title:
+            raise ValueError(f"Expected -- {i}. Title")
+        end = headers[i].start() if i < len(headers) else len(sql)
+        body = sql[header.end():end].strip("\r\n")
+        if not body.strip():
+            raise ValueError(f"Query {i} is empty.")
+        queries.append({"title": title, "sql": body})
+    size = sum(len(f"-- {i}. {q['title']}\n{q['sql']}".encode()) for i, q in enumerate(queries, 1))
+    if size + 2 * (len(queries) - 1) > MAX_BYTES:
+        raise ValueError("Formatted batch exceeds 256 KiB.")
+    return queries
+
+
 def create(session, anchor):
     creators = rex("block", "types", "--json")["creators"]
     if any(f["flavor"] == FLAVOR for c in creators for f in c["flavors"]):
@@ -99,14 +121,17 @@ def terminal_request(block, request, starting):
         client.sendall(json.dumps(request).encode())
         client.shutdown(socket.SHUT_WR)
         if client.recv(1) != b"+":
-            raise RuntimeError("The SQL viewer could not complete the request.")
+            raise RuntimeError("The SQL viewer rejected the request. Close its pane and retry.")
 
 
-def run(command):
+def run(command, batch=False, copy_all=False):
     session, anchor = target()
     if command == "check":
         return
-    sql = read_sql() if command == "open" else None
+    payload = {}
+    if command == "open":
+        sql = read_sql()
+        payload = {"queries": parse_batch(sql)} if batch else {"sql": sql}
     CACHE.mkdir(mode=0o700, exist_ok=True, parents=True)
     # One lock and block ID per originating terminal. Never cache the SQL here.
     with (CACHE / anchor["block_id"]).open("a+") as registry:
@@ -134,20 +159,31 @@ def run(command):
             registry.truncate(0)
             return
         if flavor == FLAVOR:
-            method = "update" if sql is not None else "copy_query"
-            result = rex("block", "call", "-b", block, method, "-",
-                         payload={"sql": sql} if sql is not None else {})
+            if batch:
+                method = "update_batch"
+                payload = {"queries": json.dumps(payload["queries"], ensure_ascii=False)}
+            elif command == "open":
+                method = "update"
+            else:
+                method = "copy_all" if copy_all else "copy_query"
+            result = rex("block", "call", "-b", block, method, "-", payload=payload)
             if not result.get("ok"):
                 raise RuntimeError("The SQL block could not complete the request.")
         else:
-            terminal_request(block, {"command": command, "sql": sql}, not active)
+            terminal_request(block, {"command": "copy_all" if copy_all else command, **payload}, not active)
         print(block)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "open", "copy", "status", "close"])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("open", help="Read SQL from stdin").add_argument(
+        "--batch", action="store_true", help="Separate queries with numbered headers: -- 1. Title")
+    commands.add_parser("copy", help="Copy the selected query").add_argument(
+        "--all", dest="copy_all", action="store_true", help="Copy all queries with numbered headers")
+    for name in ("check", "status", "close"):
+        commands.add_parser(name)
     try:
-        run(parser.parse_args().command)
+        run(**vars(parser.parse_args()))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
         sys.exit(f"rex-sql: {error}")

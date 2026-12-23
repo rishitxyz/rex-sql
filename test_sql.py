@@ -75,7 +75,7 @@ class RexSQL(unittest.TestCase):
 
     def cli(self, command, sql="", anchor=None, fail=False):
         env = dict(self.env, REX_BLOCK=self.anchor if anchor is None else anchor)
-        result = subprocess.run([ROOT / "rex-sql", command], input=sql, text=True,
+        result = subprocess.run([ROOT / "rex-sql", *command.split()], input=sql, text=True,
                                 capture_output=True, env=env, timeout=12)
         self.assertEqual(result.returncode != 0, fail, result.stderr)
         return result.stdout.strip()
@@ -125,6 +125,93 @@ class RexSQL(unittest.TestCase):
         for bad in ("   ", "\x1b]52;c;aa\a", "x" * 262145):
             self.cli("open", bad, fail=True)
         self.assertEqual(len(json.loads(self.rex("block", "ls", "-s", self.session, "--json"))["blocks"]), 1)
+
+    def test_ten_queries(self):
+        queries = [f"SELECT {i} AS value;" for i in range(1, 11)]
+        queries[2] = "-- Keep me\nSELECT\t'café; 東京', $$x;y$$;\n\nSELECT 3;"
+        batch = "\n\n".join(f"-- {i}. Report {i}\n{sql}" for i, sql in enumerate(queries, 1))
+        block = self.cli("open --batch", batch + "\n")
+        self.assertEqual(self.focus(), self.anchor)
+        self.assertEqual(len(json.loads(self.rex("block", "ls", "-s", self.session, "--json"))["blocks"]), 2)
+        self.rex("block", "call", "-b", block, "resize", '{"columns":54,"rows":12}')
+        screen = lambda: self.rex("capture", "-b", block, "--trim")
+        keys = lambda *names: self.rex("send-key", "-b", block, *names)
+        self.wait(lambda: "1/10" in screen())
+        self.assertIn("Report 1", screen())
+        self.assertNotIn("Report 2", screen())
+        self.assertIn("Y Copy all", screen())
+        keys("left")
+        self.wait(lambda: "10/10" in screen())
+        keys("right", "right", "right")
+        self.wait(lambda: "3/10" in screen())
+        self.assertIn("Report 3", screen())
+        self.assertEqual(self.copies(), [])
+        keys("y")
+        self.wait(lambda: len(self.copies()) == 1)
+        self.assertEqual(self.copies(), [queries[2]])
+        keys("shift+y")
+        self.wait(lambda: len(self.copies()) == 2)
+        self.assertEqual(self.copies()[-1], batch)
+        self.assertIn("Copied all", screen())
+        self.rex("do", "-b", self.anchor, "copy_sql")
+        self.wait(lambda: len(self.copies()) == 3)
+        self.assertEqual(self.copies()[-1], queries[2])
+        keys("left")
+        self.wait(lambda: "2/10" in screen())
+        self.cli("copy --all")
+        self.wait(lambda: len(self.copies()) == 4)
+        self.assertEqual(self.copies()[-1], batch)
+        self.assertEqual(self.cli("open", SQL), block)
+        self.wait(lambda: "FROM orders" in screen())
+        self.assertNotIn("Copy all", screen())
+        self.assertNotIn("/10", screen())
+        self.cli("copy")
+        self.wait(lambda: len(self.copies()) == 5)
+        self.assertEqual(self.copies()[-1], SQL)
+
+    def test_batch_validation(self):
+        original = "-- 1. Label\nSELECT 1;\n\n-- 2. More\nSELECT 2;\n"
+        block = self.cli("open", original)
+        self.rex("block", "call", "-b", block, "resize", '{"columns":50,"rows":10}')
+        for bad in ("SELECT 1;", "-- 1. Alone\nSELECT 2;", "-- 1. A\n\n-- 2. B\nSELECT 2;",
+                    "-- 1. A\nSELECT 1;\n-- 3. C\nSELECT 3;", "lost\n" + original,
+                    original + "-- 3. Empty\n", original + "-- 3.\nSELECT 3;"):
+            self.cli("open --batch", bad, fail=True)
+        self.assertEqual(json.loads(self.cli("status"))["block"], block)
+        self.cli("copy")
+        self.wait(lambda: bool(self.copies()))
+        self.assertEqual(self.copies(), [original])
+
+    def test_batch_scroll_resize_and_replace(self):
+        long_query = "\r\n".join(f"SELECT {i};" for i in range(20))
+        batch = f"-- 1. Long report on sales and products\r\n{long_query}\r\n-- 2. 東京\r\nSELECT '東京';"
+        block = self.cli("open --batch", batch)
+        screen = lambda: self.rex("capture", "-b", block, "--trim")
+        self.rex("block", "call", "-b", block, "resize", '{"columns":24,"rows":7}')
+        self.wait(lambda: "1/2" in screen())
+        self.assertIn("Y Copy all", screen())
+        self.rex("send", "-b", block, "G")
+        self.wait(lambda: "SELECT 19" in screen())
+        self.rex("send-key", "-b", block, "right")
+        self.wait(lambda: "2/2" in screen())
+        self.rex("block", "call", "-b", block, "resize", '{"columns":60,"rows":10}')
+        self.wait(lambda: "SELECT '東京';" in screen())
+        self.assertIn("2/2", screen())
+        self.rex("send-key", "-b", block, "left")
+        self.wait(lambda: "SELECT 0" in screen())
+        self.cli("copy")
+        self.wait(lambda: len(self.copies()) == 1)
+        self.assertEqual(self.copies()[0], long_query)
+        self.rex("send-key", "-b", block, "right")
+        self.wait(lambda: "2/2" in screen())
+        replacement = "-- 1. Fresh\nSELECT 42;\n\n-- 2. Next\nSELECT 43;"
+        self.assertEqual(self.cli("open --batch", replacement), block)
+        self.wait(lambda: "Fresh" in screen())
+        self.assertIn("1/2", screen())
+        self.assertNotIn("東京", screen())
+        self.cli("copy --all")
+        self.wait(lambda: len(self.copies()) == 2)
+        self.assertEqual(self.copies()[-1], replacement)
 
     def test_two_agents(self):
         other = json.loads(self.rex("split", "-s", self.session, "--shell=none", "--json",
